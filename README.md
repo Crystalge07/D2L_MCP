@@ -2,7 +2,7 @@
 
 MCP server for D2L Brightspace (Western OWL). Lets Claude check announcements, due dates (and whether you already submitted), assignment instructions, grades, and search your actual lecture slides. No more screenshots.
 
-**Read-only by design.** It only ever sends GET requests to OWL. It can't submit, post, or change anything, and downloading files doesn't mark them as read in OWL.
+**Read-only by design.** It only ever sends GET requests to OWL, and the HTTP client refuses any other kind of request before it leaves your computer. It can't submit, post, or change anything, and downloading files doesn't mark them as read in OWL.
 
 ## Setup (once)
 
@@ -39,13 +39,17 @@ claude mcp add --scope user d2l -- uv --directory /FULL/PATH/TO/d2l-mcp run d2l-
 ```
 
 ## Logging in
-Just ask Claude to "log me into OWL" (the `login_to_owl` tool). A browser window opens, you sign in with Microsoft + MFA, and it closes by itself. Claude also offers this whenever a tool says the session expired. There's no need to restart anything afterwards.
+Just ask Claude to "log me into OWL" (the `login_to_owl` tool). A browser window opens, you sign in with Microsoft + Duo, and it saves the session and closes by itself. There's no need to restart anything afterwards. From a terminal instead: `uv run d2l-mcp-login` in this folder.
 
-From a terminal instead: `uv run d2l-mcp-login` in this folder.
+**Say yes to "Stay signed in?" and tick Duo's "remember me".** The login browser keeps its profile in `~/.d2l-mcp/browser-profile`, so those choices stick (about 90 days for Microsoft). OWL's own session dies after a few hours. When that happens, the server reopens the saved profile invisibly, lets SSO sign you straight back in, and retries, so you normally never see it. You only get asked to sign in again when Microsoft or Duo actually want you.
+
+The offline tools (`search_course_files`, `read_course_file`, `list_synced_files`) read files on disk and never need a login.
+
+**Check the session:** `uv run d2l-mcp-status` shows whether the session is valid and when each course was last synced. Add `--refresh` to renew an expired session without opening a window. It exits 0 when the session is valid.
 
 ## Tools
 
-| live from OWL | local copies (synced) |
+| live from OWL (needs login) | local copies (synced, work offline) |
 |---|---|
 | `login_to_owl` | `sync_course_files` / `sync_all_courses` |
 | `list_courses` | `search_course_files` |
@@ -73,6 +77,7 @@ Search ignores line breaks, shows at most 3 hits per file, and hides a lecture's
 
 ## Tests
 `uv run python tests/test_fake_d2l.py` runs every tool against a fake D2L, with no network needed.
+`uv run python tests/test_session.py` covers the offline tools with no session, plus a real (headless) browser login and silent refresh against a local fake OWL and SSO.
 
 ## Ideas for v2
 - Embeddings search instead of keyword search ("explain the thing about stack frames")
