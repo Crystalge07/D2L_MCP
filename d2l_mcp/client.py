@@ -2,8 +2,10 @@
 
 the official way needs an app key from the school (not happening). but the d2l web ui
 itself calls these same /d2l/api/... routes using ur browser cookies — so we do the same.
-we only ever do GETs (read-only), so no xsrf token needed.
+we only ever do GETs (read-only), so no xsrf token needed — and _only_get() below enforces it:
+any non-GET request is refused before it leaves ur laptop.
 """
+import json
 import re
 from datetime import datetime, timedelta
 from typing import Any
@@ -18,21 +20,36 @@ class AuthExpired(Exception):
     """d2l kicked us to the login page = session cookies died"""
 
 
+async def _only_get(request: httpx.Request) -> None:
+    # hard guarantee this tool is read-only: nothing but GET ever goes to owl
+    if request.method != "GET":
+        raise RuntimeError(f"d2l-mcp is read-only: refused to send a {request.method} request to {request.url}")
+
+
+def _cookie_stamp() -> tuple[int, int] | None:
+    # (mtime_ns, inode): login/refresh swap in a NEW file, so this changes even within the same second
+    try:
+        st = config.COOKIE_FILE.stat()
+    except FileNotFoundError:
+        return None
+    return st.st_mtime_ns, st.st_ino
+
+
 class D2LClient:
     def __init__(self, transport: httpx.AsyncBaseTransport | None = None):
         self._transport = transport  # only used by tests to fake d2l. real use = None
         self._http: httpx.AsyncClient | None = None
-        self._cookie_mtime: float | None = None  # so we notice when u re-login
+        self._cookie_stamp: tuple[int, int] | None = None  # so we notice when u re-login / it refreshes
         self._versions: dict[str, str] = {}      # e.g. {"lp": "1.47", "le": "1.80"}
         self._courses: list[dict] | None = None  # cached for the session, courses don't change mid-day
 
     # ---------- plumbing ----------
 
     async def _client(self) -> httpx.AsyncClient:
-        # if cookies.json changed since we built the client (u ran login again),
+        # if cookies.json changed since we built the client (u logged in again / silent refresh),
         # rebuild it w/ the fresh cookies. means no need to restart claude after re-login
-        mtime = config.COOKIE_FILE.stat().st_mtime if config.COOKIE_FILE.exists() else None
-        if self._http is None or mtime != self._cookie_mtime:
+        stamp = _cookie_stamp()
+        if self._http is None or stamp != self._cookie_stamp:
             if self._http is not None:
                 await self._http.aclose()
             self._http = httpx.AsyncClient(
@@ -41,11 +58,27 @@ class D2LClient:
                 follow_redirects=False,       # we follow manually in _request() to catch login redirects
                 timeout=60,
                 transport=self._transport,
+                event_hooks={"request": [_only_get]},
             )
-            self._cookie_mtime = mtime
+            self._cookie_stamp = stamp
         return self._http
 
     async def _request(self, path: str, params: dict | None = None) -> httpx.Response:
+        try:
+            return await self._request_once(path, params)
+        except (AuthExpired, auth.NotLoggedIn) as first:
+            # before bugging u: try making a new session from the saved browser profile (microsoft's
+            # "stay signed in" + duo's "remember me" usually make this click-free), then retry once
+            if not await auth.refresh_session():
+                if isinstance(first, auth.NotLoggedIn):
+                    raise
+                raise AuthExpired(auth.EXPIRED_MSG) from None
+        try:
+            return await self._request_once(path, params)
+        except AuthExpired:
+            raise AuthExpired(auth.EXPIRED_MSG) from None
+
+    async def _request_once(self, path: str, params: dict | None = None) -> httpx.Response:
         http = await self._client()
         expected_host = urlparse(config.BASE_URL).netloc
 
@@ -127,6 +160,7 @@ class D2LClient:
                 }
                 for e in raw
             ]
+            _save_course_cache(self._courses)
         courses = [c for c in self._courses if c["can_access"]]
         return courses if include_past else [c for c in courses if c["active"]]
 
@@ -171,6 +205,23 @@ class D2LClient:
     async def topic_file(self, org_id: int, topic_id: int) -> bytes:
         le = await self.ver("le")
         return await self.get_bytes(f"/d2l/api/le/{le}/{org_id}/content/topics/{topic_id}/file")
+
+
+def _save_course_cache(courses: list[dict]) -> None:
+    # remember the course list on disk so the offline tools (search/list synced files) can turn
+    # "data structures" into a folder w/o asking owl. best effort — never break a live call over it
+    try:
+        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        config.COURSES_CACHE.write_text(json.dumps(courses, indent=2))
+    except OSError:
+        pass
+
+
+def load_course_cache() -> list[dict]:
+    try:
+        return json.loads(config.COURSES_CACHE.read_text())
+    except (OSError, ValueError):
+        return []
 
 
 _COURSE_CODE = re.compile(r"^([A-Z]+ \d{4}[A-Z]?)\b")

@@ -15,6 +15,7 @@ dependencies = [
 [project.scripts]
 d2l-mcp = "d2l_mcp.server:main"
 d2l-mcp-login = "d2l_mcp.auth:main"
+d2l-mcp-status = "d2l_mcp.status:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -13,7 +13,7 @@ from mcp.server.mcpserver import MCPServer  # mcp sdk 2.x name (was FastMCP in 1
 
 from . import auth, config
 from .auth import NotLoggedIn
-from .client import AuthExpired, D2LClient, parse_date
+from .client import AuthExpired, D2LClient, load_course_cache, parse_date
 from .extract import strip_html
 from .sync import INSTRUCTIONS_DIR, course_dir, linked_files, search, sync_course
 
@@ -24,7 +24,9 @@ mcp = MCPServer(
         "Tools for the user's D2L Brightspace (Western OWL) account. When the user mentions a course, "
         "lecture, assignment, announcement or grade, use these instead of asking for screenshots. "
         "For questions about course material, search_course_files first; if empty, sync_course_files then search again. "
-        "If a tool says the user isn't logged in or the session expired, call login_to_owl."
+        "search_course_files, read_course_file and list_synced_files read files already on disk and work without an "
+        "OWL login. If a live tool says the user isn't logged in or the session expired, call login_to_owl. "
+        "This server is read-only: it can't submit, post or change anything on OWL."
     ),
 )
 client = D2LClient()  # one shared client = cookies + api versions + course list cached across calls
@@ -51,24 +53,45 @@ def friendly_errors(fn):
     return wrapper
 
 
-async def resolve_course(query: str) -> dict:
+def _match_course(query: str, courses: list[dict], what: str = "course") -> dict:
     # lets u say "2211" or "data structures" instead of the org unit id
-    courses = await client.my_courses(include_past=True)
     q = query.lower().strip()
     hits = [
         c for c in courses
-        if q in c["code"].lower() or q in c["name"].lower() or q == c.get("raw_code", "").lower() or q == str(c["id"])
+        if q in c["code"].lower() or q in c["name"].lower() or q == (c.get("raw_code") or "").lower() or q == str(c.get("id"))
     ]
     # if a course matches in both current + past terms, prefer the current one
     if len(hits) > 1:
-        active = [c for c in hits if c["active"]]
+        active = [c for c in hits if c.get("active")]
         hits = active or hits
     if len(hits) == 1:
         return hits[0]
-    names = "\n".join(f"- {c['code']} | {c['name']}" for c in (hits or courses))
+    names = "\n".join(f"- {c['code']} | {c['name']}" for c in (hits or courses)) or "(none)"
     if not hits:
-        raise ValueError(f"no course matching '{query}'. ur courses:\n{names}")
-    raise ValueError(f"'{query}' matches multiple courses, be more specific:\n{names}")
+        raise ValueError(f"no {what} matching '{query}'. ur {what}s:\n{names}")
+    raise ValueError(f"'{query}' matches multiple {what}s, be more specific:\n{names}")
+
+
+async def resolve_course(query: str) -> dict:
+    # LIVE: asks owl for the course list (needs a session)
+    return _match_course(query, await client.my_courses(include_past=True))
+
+
+def resolve_local_course(query: str):
+    """OFFLINE: course query -> its synced folder, using only what's on disk (never touches owl).
+    names come from the course list cached at the last live call; folders synced before that cache
+    existed still match by their folder name (= course code)"""
+    cached: dict[str, dict] = {}
+    for c in load_course_cache():
+        d = course_dir(c).name
+        if d not in cached or (c.get("active") and not cached[d].get("active")):
+            cached[d] = c  # same code in 2 terms -> one folder; describe it w/ the current one
+    dirs = sorted(d for d in config.SYNC_DIR.iterdir() if d.is_dir()) if config.SYNC_DIR.exists() else []
+    local = [{**cached.get(d.name, {"code": d.name, "name": d.name}), "dir": d} for d in dirs]
+    try:
+        return _match_course(query, local, what="synced course")["dir"]
+    except ValueError as e:
+        raise ValueError(f"{e}\n(a course that isn't synced yet needs sync_course_files first — that one talks to OWL)") from None
 
 
 # =============== LOGIN ===============
@@ -79,18 +102,24 @@ _login_task: asyncio.Task | None = None  # the browser login running in the back
 @mcp.tool()
 async def login_to_owl() -> str:
     """Log the user in to OWL (D2L). Opens a browser window on their computer where they sign in with
-    Microsoft SSO + MFA themselves. Call this when another tool says the user isn't logged in or the
+    Microsoft SSO + Duo themselves. Call this when another tool says the user isn't logged in or the
     session expired. Returns quickly: if they're still signing in, tell them to finish in the window and
-    then ask again — the other tools pick up the new session automatically."""
+    then ask again — the session is saved automatically once they're in, and the other tools pick it up."""
     global _login_task
     if _login_task is not None and not _login_task.done():
         return "the OWL login window is already open — finish signing in there, then ask again."
+    try:
+        if await auth.check_session():
+            return "✅ already logged in to OWL — the session is valid, no need to sign in again."
+    except httpx.HTTPError:
+        pass  # can't tell (offline?) -> just open the window
     _login_task = asyncio.create_task(auth.login())
     try:
         # microsoft usually remembers the browser, so this often finishes in a few secs w/ no clicks
         await asyncio.wait_for(asyncio.shield(_login_task), timeout=25)
     except asyncio.TimeoutError:
-        return ("opened a browser window for OWL — sign in there (Microsoft + MFA). it'll close by itself "
+        return ("opened a browser window for OWL — sign in there (Microsoft + Duo; say yes to 'Stay signed in' "
+                "and tick 'remember me' so it renews itself later). it saves the session and closes by itself "
                 "once ur in (5 min limit). then ask again.")
     except auth.LoginFailed as e:
         return f"login didn't finish: {e}"
@@ -248,7 +277,7 @@ async def get_course_outline(course: str) -> str:
     return f"# {c['name']}\n" + "\n".join(lines)
 
 
-# =============== SYNC + SEARCH (local copies of course files) ===============
+# =============== SYNC (needs owl) + SEARCH (offline, local copies of course files) ===============
 
 # a first sync can take minutes, longer than claude apps wait for one tool call. so syncs run as
 # background tasks: the tool waits up to SYNC_WAIT secs, and if it's not done says "still going, ask again".
@@ -328,8 +357,9 @@ async def sync_all_courses() -> str:
 @friendly_errors
 async def search_course_files(query: str, course: str | None = None) -> str:
     """Full-text search over synced course files (lecture slides, PDFs, labs). Returns file, page/slide, and a snippet.
-    Use short specific queries (e.g. 'linked list', 'malloc'). If nothing's found the course may not be synced yet."""
-    folder = course_dir(await resolve_course(course)) if course else None
+    Use short specific queries (e.g. 'linked list', 'malloc'). If nothing's found the course may not be synced yet.
+    Works offline — no OWL login needed."""
+    folder = resolve_local_course(course) if course else None
     hits = search(query, folder)
     if not hits:
         return f"no matches for '{query}'. if this course hasn't been synced, run sync_course_files first."
@@ -340,7 +370,8 @@ async def search_course_files(query: str, course: str | None = None) -> str:
 @friendly_errors
 async def read_course_file(file: str, offset: int = 0, max_chars: int = 30000) -> str:
     """Read the extracted text of a synced file. `file` is the path shown by search_course_files or
-    list_synced_files. Long files are returned in chunks — call again with the given offset to continue."""
+    list_synced_files. Long files are returned in chunks — call again with the given offset to continue.
+    Works offline — no OWL login needed."""
     # resolve inside SYNC_DIR only — don't let a weird path read random files on ur laptop
     target = (config.SYNC_DIR / (file + ".txt")).resolve()
     if config.SYNC_DIR.resolve() not in target.parents or not target.exists():
@@ -354,8 +385,8 @@ async def read_course_file(file: str, offset: int = 0, max_chars: int = 30000) -
 @mcp.tool()
 @friendly_errors
 async def list_synced_files(course: str) -> str:
-    """List all locally synced files for a course (only ones with readable text)."""
-    cdir = course_dir(await resolve_course(course))
+    """List all locally synced files for a course (only ones with readable text). Works offline — no OWL login needed."""
+    cdir = resolve_local_course(course)
     files = sorted(p for p in cdir.rglob("*.txt") if not p.name.startswith("_"))
     if not files:
         return "nothing synced for this course yet — run sync_course_files first."
